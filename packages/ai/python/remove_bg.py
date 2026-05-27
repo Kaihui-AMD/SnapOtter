@@ -133,7 +133,8 @@ def main():
         try:
             session = new_session(model, providers=providers)
         except Exception as e:
-            if "CUDAExecutionProvider" in providers:
+            if "CUDAExecutionProvider" in providers or "ROCMExecutionProvider" in providers \
+                    or "MIGraphXExecutionProvider" in providers:
                 from gpu import emit_info
                 emit_info(f"GPU session failed ({e}), falling back to CPU")
                 session = new_session(model, providers=["CPUExecutionProvider"])

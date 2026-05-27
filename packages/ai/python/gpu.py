@@ -27,7 +27,7 @@ def _nvidia_smi_gpu_name():
 
 @functools.lru_cache(maxsize=1)
 def gpu_available():
-    """Return True if a usable CUDA GPU is present at runtime."""
+    """Return True if a usable GPU (CUDA or ROCm) is present at runtime."""
     override = os.environ.get("SNAPOTTER_GPU")
     if override is not None and override.lower() in ("0", "false", "no"):
         return False
@@ -37,8 +37,12 @@ def gpu_available():
     if torch_available:
         return True
 
-    # torch either isn't installed or can't use CUDA. Fall through to
-    # ONNX Runtime + nvidia-smi so ONNX-based tools can still use GPU.
+    # torch either isn't installed or can't use the GPU. Fall through to
+    # ONNX Runtime so ONNX-based tools can still use GPU if available.
+    onnx_rocm = _try_onnx_rocm()
+    if onnx_rocm:
+        return True
+
     onnx_available = _try_onnx_cuda()
     if onnx_available:
         return True
@@ -63,23 +67,33 @@ def _try_torch_cuda():
 
     if torch.cuda.is_available():
         name = torch.cuda.get_device_name(0)
-        print(f"[gpu] CUDA available via torch: {name}", file=sys.stderr, flush=True)
+        hip_version = getattr(torch.version, "hip", None)
+        backend = f"ROCm {hip_version}" if hip_version else "CUDA"
+        print(f"[gpu] {backend} available via torch: {name}", file=sys.stderr, flush=True)
         return True
 
-    # CUDA not available -- diagnose why.
+    # GPU not available — diagnose why.
     cuda_version = getattr(torch.version, "cuda", None)
-    if not cuda_version:
+    hip_version = getattr(torch.version, "hip", None)
+    if not cuda_version and not hip_version:
         gpu_name = _nvidia_smi_gpu_name()
         if gpu_name:
             print(f"[gpu] torch is a CPU-only build but GPU is present ({gpu_name}) "
-                  "-- reinstall AI features to get CUDA support",
+                  "-- reinstall AI features to get GPU support",
                   file=sys.stderr, flush=True)
         else:
             print("[gpu] torch is a CPU-only build and no GPU detected",
                   file=sys.stderr, flush=True)
         return False
 
-    # torch has CUDA compiled in but can't access the GPU.
+    if hip_version:
+        # ROCm build of torch but GPU not visible.
+        print(f"[gpu] torch is a ROCm build (HIP {hip_version}) but cannot access AMD GPU "
+              "-- check that /dev/kfd and /dev/dri are accessible in the container",
+              file=sys.stderr, flush=True)
+        return False
+
+    # CUDA build of torch but GPU not visible.
     diag = [f"torch has CUDA {cuda_version} but cannot access GPU"]
     ld_path = os.environ.get("LD_LIBRARY_PATH", "")
     diag.append(f"LD_LIBRARY_PATH={'<empty>' if not ld_path else ld_path}")
@@ -94,6 +108,24 @@ def _try_torch_cuda():
         diag.append("nvidia-smi also cannot find a GPU")
     print(f"[gpu] {'; '.join(diag)}", file=sys.stderr, flush=True)
     return False
+
+
+def _try_onnx_rocm():
+    """Check GPU via ONNX Runtime ROCm providers (MIGraphX or ROCM EP)."""
+    try:
+        import onnxruntime as _ort
+        providers = _ort.get_available_providers()
+        if "MIGraphXExecutionProvider" in providers:
+            print("[gpu] ROCm available via ONNX Runtime MIGraphXExecutionProvider",
+                  file=sys.stderr, flush=True)
+            return True
+        if "ROCMExecutionProvider" in providers:
+            print("[gpu] ROCm available via ONNX Runtime ROCMExecutionProvider",
+                  file=sys.stderr, flush=True)
+            return True
+        return False
+    except Exception:
+        return False
 
 
 def _try_onnx_cuda():
@@ -123,12 +155,19 @@ def onnx_providers():
         try:
             import onnxruntime as _ort
             available = _ort.get_available_providers()
+            if "MIGraphXExecutionProvider" in available:
+                return (["MIGraphXExecutionProvider", "CPUExecutionProvider"], "cuda")
+            if "ROCMExecutionProvider" in available:
+                return (["ROCMExecutionProvider", "CPUExecutionProvider"], "cuda")
             if "CUDAExecutionProvider" in available:
                 return (["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda")
-            emit_info("GPU detected by torch but CUDAExecutionProvider not available in onnxruntime "
-                      "-- install onnxruntime-gpu for GPU acceleration")
+            emit_info("GPU detected by torch but neither ROCMExecutionProvider nor "
+                      "CUDAExecutionProvider available in onnxruntime "
+                      "-- install onnxruntime-rocm or onnxruntime-gpu for GPU acceleration")
+            return (["CPUExecutionProvider"], "cpu")
         except ImportError:
-            emit_info("onnxruntime not installed, cannot check CUDA provider")
+            emit_info("onnxruntime not installed, cannot check GPU provider")
+            return (["CPUExecutionProvider"], "cpu")
     emit_info("No GPU detected, processing on CPU")
     return (["CPUExecutionProvider"], "cpu")
 
@@ -148,8 +187,9 @@ def safe_onnx_session(model_path, providers=None):
         session = ort.InferenceSession(model_path, providers=providers)
         return session, device
     except Exception as e:
-        if "CUDAExecutionProvider" in providers:
-            emit_info(f"CUDA init failed ({e}), falling back to CPU")
+        if "CUDAExecutionProvider" in providers or "ROCMExecutionProvider" in providers \
+                or "MIGraphXExecutionProvider" in providers:
+            emit_info(f"GPU ONNX init failed ({e}), falling back to CPU")
             session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
             return session, "cpu"
         raise

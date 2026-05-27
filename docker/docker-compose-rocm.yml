@@ -1,0 +1,118 @@
+name: SnapOtter
+
+# AMD ROCm GPU deployment.
+#
+# Usage:
+#   docker compose -f docker/docker-compose-rocm.yml up -d
+#
+# Verify GPU detection after the first AI request:
+#   docker logs SnapOtter 2>&1 | grep -i "gpu\|rocm\|amd"
+#
+# Requirements:
+#   - AMD GPU supported by ROCm (gfx906 / Vega20 or newer)
+#   - ROCm driver installed on the host (amdgpu-dkms + ROCm stack)
+#     Install guide: https://rocm.docs.amd.com/projects/install-on-linux/en/latest/
+#   - Your user in the 'render' and 'video' groups:
+#       sudo usermod -aG render,video $USER
+#
+# GPU-accelerated tools (PyTorch ROCm 6.3):
+#   Upscale, Enhance Faces, Noise Removal, Restore Photo, Colorize, Erase Object
+#
+# CPU-only tools (no ROCm support in these libraries):
+#   Background Removal, Transparency Fixer (rembg / ONNX Runtime)
+#   OCR (PaddleOCR / PaddlePaddle)
+#   Blur Faces (MediaPipe)
+#
+# Hardware notes:
+#   RDNA 4 (gfx1201 / RX 9700, RX 9070 XT):
+#     ROCBLAS_USE_HIPBLASLT=0 is pre-set in the image — required for stable
+#     rocBLAS operation. See Dockerfile.rocm for details.
+#   RDNA 3 (gfx1100/1101, 7900 XTX, 7800 XT):
+#     Works out of the box. You may unset ROCBLAS_USE_HIPBLASLT.
+#   Strix Halo (gfx1151 / Ryzen AI Max+):
+#     UMA memory — set PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+#     to avoid OOM on large upscale jobs.
+
+services:
+  SnapOtter:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.rocm
+    image: snapotter:rocm
+    container_name: SnapOtter
+    ports:
+      # For internet-facing deployments, bind to localhost only:
+      # - "127.0.0.1:1349:1349"
+      - "1349:1349"
+    volumes:
+      - SnapOtter-data:/data
+      - SnapOtter-workspace:/tmp/workspace
+    # AMD GPU device access.
+    # /dev/kfd  — AMD kernel fusion driver (compute)
+    # /dev/dri  — Direct Rendering Infrastructure (display / render nodes)
+    devices:
+      - /dev/kfd
+      - /dev/dri
+    group_add:
+      - video
+      - render
+    environment:
+      - AUTH_ENABLED=true
+      - DEFAULT_USERNAME=admin
+      - DEFAULT_PASSWORD=admin
+      - SKIP_MUST_CHANGE_PASSWORD=${SKIP_MUST_CHANGE_PASSWORD:-false}
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-0}
+      - MAX_BATCH_SIZE=${MAX_BATCH_SIZE:-0}
+      - MAX_MEGAPIXELS=${MAX_MEGAPIXELS:-0}
+      - CONCURRENT_JOBS=${CONCURRENT_JOBS:-0}
+      - MAX_WORKER_THREADS=${MAX_WORKER_THREADS:-0}
+      - PROCESSING_TIMEOUT_S=${PROCESSING_TIMEOUT_S:-0}
+      - MAX_PIPELINE_STEPS=${MAX_PIPELINE_STEPS:-0}
+      - RATE_LIMIT_PER_MIN=${RATE_LIMIT_PER_MIN:-0}
+      - MAX_USERS=${MAX_USERS:-0}
+      - SESSION_DURATION_HOURS=${SESSION_DURATION_HOURS:-168}
+      - TRUST_PROXY=${TRUST_PROXY:-true}
+      # ── AMD GPU tuning ──────────────────────────────────────────────
+      # ROCBLAS_USE_HIPBLASLT=0 is required for RDNA 4 (gfx1201).
+      # Remove or override with =1 on older architectures (gfx1100, CDNA).
+      - ROCBLAS_USE_HIPBLASLT=${ROCBLAS_USE_HIPBLASLT:-0}
+      # Strix Halo (gfx1151 / UMA memory) — uncomment if you run OOM on upscale:
+      # - PYTORCH_HIP_ALLOC_CONF=expandable_segments:True
+      # ── OIDC Authentication (optional) ─────────────────────────────
+      # - EXTERNAL_URL=https://photos.example.com
+      # - OIDC_ENABLED=false
+      # - OIDC_ISSUER_URL=
+      # - OIDC_CLIENT_ID=
+      # - OIDC_CLIENT_SECRET=
+      # - OIDC_SCOPES=openid profile email
+      # - COOKIE_SECRET=
+    restart: unless-stopped
+    mem_limit: 8g
+    memswap_limit: 8g
+    cpus: 8
+    pids_limit: 1024
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+    # PyTorch ROCm uses /dev/shm for inter-process tensor sharing.
+    shm_size: "2gb"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:1349/api/v1/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+volumes:
+  SnapOtter-data:
+  SnapOtter-workspace:

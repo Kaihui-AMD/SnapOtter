@@ -58,6 +58,77 @@ def has_nvidia_gpu() -> bool:
         return False
 
 
+def has_amd_gpu() -> bool:
+    """Check whether an AMD ROCm GPU is accessible at runtime.
+
+    /dev/kfd is the AMD Kernel Fusion Driver node — it exists only when the
+    amdgpu driver is loaded and the container has device access.  We confirm
+    with rocm-smi when available, but treat /dev/kfd alone as sufficient
+    because rocm-smi may not be in PATH in minimal base images.
+    """
+    if not os.path.exists("/dev/kfd"):
+        return False
+    try:
+        result = subprocess.run(
+            ["rocm-smi", "--showid"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            return True
+        # rocm-smi present but failed (e.g. permission error) — /dev/kfd
+        # exists so treat the GPU as accessible; pip install will confirm.
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+    return True
+
+
+def rocm_packages(packages: list[str]) -> list[str]:
+    """Replace CUDA-specific packages with AMD ROCm equivalents.
+
+    Called on amd64 when an AMD GPU (/dev/kfd) is detected.
+
+    Replacements:
+      - torch==X.Y.Z+cuNNN  →  torch/torchvision/triton ROCm 7.2.3 wheels
+        installed via direct AMD wheel URLs. Full URLs are required because
+        torch/triton also exist on PyPI; pip without version pinning would
+        pick PyPI's CUDA wheels over AMD's ROCm ones via -f alone.
+        Supports gfx1100/1101 (RDNA 3), gfx1151 (Strix Halo), gfx1201 (RDNA 4).
+      - onnxruntime-gpu  →  onnxruntime-migraphx (MIGraphXExecutionProvider + ROCMExecutionProvider)
+      - paddlepaddle-gpu  →  paddlepaddle (no ROCm build available)
+    """
+    # Direct wheel URLs are necessary: torch/triton/torchvision exist on PyPI
+    # (CUDA), so a plain -f find-links without version pinning lets pip pick
+    # the newer PyPI CUDA wheel. Full URLs guarantee AMD's ROCm wheels.
+    _py = f"cp{sys.version_info.major}{sys.version_info.minor}"
+    _BASE = "https://repo.radeon.com/rocm/manylinux/rocm-rel-7.2.3"
+    _TRITON = f"{_BASE}/triton-3.5.1%2Brocm7.2.3.gita272dfa8-{_py}-{_py}-linux_x86_64.whl"
+    _TORCH = f"{_BASE}/torch-2.9.1%2Brocm7.2.3.lw.gitebc02d69-{_py}-{_py}-linux_x86_64.whl"
+    _TORCHVISION = f"{_BASE}/torchvision-0.24.0%2Brocm7.2.3.gitb919bd0c-{_py}-{_py}-linux_x86_64.whl"
+
+    result = []
+    for pkg in packages:
+        first_token = pkg.split()[0] if pkg.strip() else ""
+
+        # Replace CUDA torch/torchvision multi-package entries, e.g.:
+        # "torch==2.7.0+cu126 torchvision==0.22.0+cu126 --index-url ..."
+        # triton is installed first to satisfy torch's pinned dependency.
+        if first_token.startswith("torch==") and "+cu" in first_token:
+            result.append(_TRITON)
+            result.append(f"{_TORCH} {_TORCHVISION}")
+            continue
+
+        name = pkg.split("==")[0].split(">=")[0].split("[")[0].strip()
+
+        if name == "onnxruntime-gpu":
+            result.append(f"onnxruntime-migraphx -f {_BASE}/")
+        elif name == "paddlepaddle-gpu":
+            version_token = pkg.split()[0][len(name):]
+            result.append("paddlepaddle" + version_token.split()[0] if version_token else "paddlepaddle")
+        else:
+            result.append(pkg)
+    return result
+
+
 def cpu_fallback_packages(packages: list[str]) -> list[str]:
     """Replace GPU-only packages with their CPU equivalents.
 
@@ -152,12 +223,17 @@ def install_packages(bundle: dict, arch: str) -> None:
     arch_pkgs = packages_section.get(arch, [])
     all_pkgs = common_pkgs + arch_pkgs
 
-    # On amd64 without GPU, swap GPU packages for CPU equivalents to avoid
-    # segfaults from onnxruntime-gpu / paddlepaddle-gpu trying to init CUDA.
-    if arch == "amd64" and not has_nvidia_gpu():
-        all_pkgs = cpu_fallback_packages(all_pkgs)
-        sys.stderr.write("No NVIDIA GPU detected — using CPU package variants\n")
-        sys.stderr.flush()
+    # On amd64, select the right package set based on GPU type.
+    # Check AMD first (ROCm image may lack nvidia-smi, causing a false "no GPU").
+    if arch == "amd64":
+        if has_amd_gpu():
+            all_pkgs = rocm_packages(all_pkgs)
+            sys.stderr.write("AMD ROCm GPU detected — using ROCm package variants\n")
+            sys.stderr.flush()
+        elif not has_nvidia_gpu():
+            all_pkgs = cpu_fallback_packages(all_pkgs)
+            sys.stderr.write("No GPU detected — using CPU package variants\n")
+            sys.stderr.flush()
     pip_flags = bundle.get("pipFlags", {})
     post_install = bundle.get("postInstall", [])
 

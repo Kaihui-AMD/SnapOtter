@@ -49,6 +49,20 @@ docker run -d --name snapotter -p 1349:1349 --gpus all -v snapotter-data:/data s
 
 </details>
 
+<details>
+<summary><sub>Have an AMD GPU (ROCm)? Click here for GPU acceleration.</sub></summary>
+<br>
+
+Use Docker Compose for AMD GPU acceleration:
+
+```bash
+docker compose -f docker/docker-compose-rocm.yml up -d
+```
+
+> Requires an AMD GPU with ROCm driver installed. See the [ROCm installation guide](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/) for setup instructions.
+
+</details>
+
 **Default credentials:**
 
 | Field    | Value   |
