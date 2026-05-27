@@ -309,7 +309,7 @@ try {
   const dispatcherResult = await initDispatcher();
   const gpuLine = dispatcherResult.ready
     ? dispatcherResult.gpu
-      ? "[INFO] GPU detected -- AI tools will use CUDA acceleration"
+      ? "[INFO] GPU detected -- AI tools will use GPU acceleration"
       : "[WARN] No GPU detected -- AI tools will use CPU (slower)"
     : "[WARN] AI sidecar did not start -- AI tools will use per-request Python (slower)";
   console.log(
